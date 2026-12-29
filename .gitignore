@@ -1,0 +1,31 @@
+# Gradle & Android build artifacts
+*.iml
+.gradle/
+.kotlin/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
+/keystore.properties
+
+# KeepBridge Python environment & secrets (NEVER commit .env!)
+keepbridge/.env
+keepbridge/.venv/
+keepbridge/venv/
+keepbridge/__pycache__/
+keepbridge/*.pyc
+keepbridge/*.pyo
+keepbridge/*.log
+keepbridge/*.db
+keepbridge/keep_cache.json

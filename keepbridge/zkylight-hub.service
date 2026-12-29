@@ -1,0 +1,17 @@
+[Unit]
+Description=Zkylight Companion Hub (Google Keep Bidirectional Bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Update User and WorkingDirectory to match where you copied the keepbridge/ folder
+User=YOUR_LINUX_USER
+WorkingDirectory=/opt/zkylight-hub
+ExecStart=/opt/zkylight-hub/.venv/bin/python /opt/zkylight-hub/app.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
