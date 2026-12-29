@@ -1060,7 +1060,7 @@ private fun GoogleCalendarSettingsTab(
                             color = ZkylightColors.TextPrimary
                         )
                         Text(
-                            text = "Uses Google's exact wall-clock event time instead of converting through Android's device timezone (${java.time.ZoneId.systemDefault().id}). Fixes 1-hour DST shifts on older Android tablets (e.g., Alberta / BC).",
+                            text = "Uses Google's exact wall-clock event time instead of converting through Android's device timezone (${java.time.ZoneId.systemDefault().id}). Fixes 1-hour DST shifts on older Android tablets with outdated timezone rules.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = ZkylightColors.TextSecondary
                         )
@@ -1935,7 +1935,7 @@ private fun ThemesDisplaySettingsTab(
                     HorizontalDivider(color = ZkylightColors.Border)
 
                     Text(
-                        text = "Active City: $weatherCity",
+                        text = "Active City: ${weatherCity.ifBlank { "Not set — pick or search a city below" }}",
                         style = MaterialTheme.typography.titleMedium,
                         color = ZkylightColors.Primary
                     )
@@ -1978,7 +1978,7 @@ private fun ThemesDisplaySettingsTab(
                         OutlinedTextField(
                             value = citySearchQuery,
                             onValueChange = { citySearchQuery = it },
-                            label = { Text("Search any city (e.g. Banff, Kelowna, Seattle)") },
+                            label = { Text("Search any city (e.g. Boston, Austin, London)") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )

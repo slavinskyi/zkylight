@@ -294,7 +294,7 @@ object GoogleCalendarService {
 
                 // Google Calendar returns start.dateTime already formatted in the calendar's own timezone
                 // using Google's up-to-date server tzdata. Keeping its wall-clock LocalDateTime bypasses
-                // stale Android 12 DST/tzdata rules (e.g., Alberta / BC permanent time changes).
+                // stale Android 12 DST/tzdata rules.
                 val isUtcCalendar = startDateTimeStr.endsWith("Z", ignoreCase = true) &&
                     (calendarTimeZone.isBlank() ||
                         calendarTimeZone.equals("UTC", ignoreCase = true) ||

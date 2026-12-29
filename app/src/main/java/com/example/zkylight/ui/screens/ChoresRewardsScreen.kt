@@ -195,19 +195,35 @@ fun ChoresRewardsScreen(
         }
 
         // Kids Star Cards
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            kids.forEach { kid ->
-                KidRewardCard(
-                    kid = kid,
-                    settings = settings,
-                    parentUnlocked = parentUnlocked,
-                    onRedeemClick = { kidToRedeem = kid },
-                    onAdjustStars = { delta -> onAdjustStars(kid.id, delta) },
-                    modifier = Modifier.weight(1f)
+        if (kids.isEmpty()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = ZkylightColors.Surface,
+                border = BorderStroke(1.dp, ZkylightColors.Border)
+            ) {
+                Text(
+                    text = "No kid profiles configured yet — add your family members in Settings → Profiles (default PIN: 1234).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ZkylightColors.TextSecondary,
+                    modifier = Modifier.padding(16.dp)
                 )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                kids.forEach { kid ->
+                    KidRewardCard(
+                        kid = kid,
+                        settings = settings,
+                        parentUnlocked = parentUnlocked,
+                        onRedeemClick = { kidToRedeem = kid },
+                        onAdjustStars = { delta -> onAdjustStars(kid.id, delta) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 

@@ -345,6 +345,7 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
     fun refreshWeather() {
         viewModelScope.launch {
             val s = _state.value.settings
+            if (s.weatherCity.isBlank()) return@launch
             val live = WeatherClient.fetchWeather(
                 cityName = s.weatherCity,
                 lat = s.weatherLat,
