@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,11 +54,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,6 +86,21 @@ import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
 private val HOURS_LIST = (6..22).toList()
+private const val CALENDAR_PAGER_BASE_PAGE = 5_000
+private const val CALENDAR_PAGER_PAGE_COUNT = 10_000
+
+private fun dateForCalendarPage(
+    baseDate: LocalDate,
+    mode: CalendarViewMode,
+    page: Int
+): LocalDate {
+    val offset = (page - CALENDAR_PAGER_BASE_PAGE).toLong()
+    return when (mode) {
+        CalendarViewMode.WEEK, CalendarViewMode.SUMMARY -> baseDate.plusWeeks(offset)
+        CalendarViewMode.MONTH -> baseDate.plusMonths(offset)
+        CalendarViewMode.DAY -> baseDate.plusDays(offset)
+    }
+}
 
 private data class EventDialogDraft(
     val existingId: String? = null,
@@ -111,7 +131,25 @@ fun CalendarScreen(
     onDeleteEvent: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var anchorDate by remember { mutableStateOf(LocalDate.now()) }
+    var baseAnchorDate by remember { mutableStateOf(LocalDate.now()) }
+    var activePagerMode by remember { mutableStateOf(viewMode) }
+    val pagerState = rememberPagerState(
+        initialPage = CALENDAR_PAGER_BASE_PAGE,
+        pageCount = { CALENDAR_PAGER_PAGE_COUNT }
+    )
+    val coroutineScope = rememberCoroutineScope()
+
+    // Preserve the exact date the user was viewing when switching between Week / Summary / Month / Day
+    LaunchedEffect(viewMode) {
+        if (viewMode != activePagerMode) {
+            val currentViewed = dateForCalendarPage(baseAnchorDate, activePagerMode, pagerState.currentPage)
+            baseAnchorDate = currentViewed
+            activePagerMode = viewMode
+            pagerState.scrollToPage(CALENDAR_PAGER_BASE_PAGE)
+        }
+    }
+
+    val anchorDate = dateForCalendarPage(baseAnchorDate, activePagerMode, pagerState.currentPage)
     var selectedMemberIds by remember(members) { mutableStateOf(members.map { it.id }.toSet()) }
     var activeDraft by remember { mutableStateOf<EventDialogDraft?>(null) }
 
@@ -166,32 +204,35 @@ fun CalendarScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = periodTitle(anchorDate, viewMode),
+                    text = periodTitle(anchorDate, activePagerMode),
                     style = MaterialTheme.typography.headlineMedium,
                     color = ZkylightColors.TextPrimary
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 OutlinedButton(
-                    onClick = { anchorDate = LocalDate.now() },
+                    onClick = {
+                        baseAnchorDate = LocalDate.now()
+                        coroutineScope.launch {
+                            if (kotlin.math.abs(pagerState.currentPage - CALENDAR_PAGER_BASE_PAGE) <= 2) {
+                                pagerState.animateScrollToPage(CALENDAR_PAGER_BASE_PAGE)
+                            } else {
+                                pagerState.scrollToPage(CALENDAR_PAGER_BASE_PAGE)
+                            }
+                        }
+                    },
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                 ) {
                     Text("Today")
                 }
                 IconButton(onClick = {
-                    anchorDate = when (viewMode) {
-                        CalendarViewMode.WEEK, CalendarViewMode.SUMMARY -> anchorDate.minusWeeks(1)
-                        CalendarViewMode.MONTH -> anchorDate.minusMonths(1)
-                        CalendarViewMode.DAY -> anchorDate.minusDays(1)
-                    }
+                    val target = (pagerState.currentPage - 1).coerceAtLeast(0)
+                    coroutineScope.launch { pagerState.animateScrollToPage(target) }
                 }) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous")
                 }
                 IconButton(onClick = {
-                    anchorDate = when (viewMode) {
-                        CalendarViewMode.WEEK, CalendarViewMode.SUMMARY -> anchorDate.plusWeeks(1)
-                        CalendarViewMode.MONTH -> anchorDate.plusMonths(1)
-                        CalendarViewMode.DAY -> anchorDate.plusDays(1)
-                    }
+                    val target = (pagerState.currentPage + 1).coerceAtMost(CALENDAR_PAGER_PAGE_COUNT - 1)
+                    coroutineScope.launch { pagerState.animateScrollToPage(target) }
                 }) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next")
                 }
@@ -280,7 +321,7 @@ fun CalendarScreen(
             }
         }
 
-        // Main Calendar Grid
+        // Main Calendar Grid (swipe left / right to browse forward & backward across weeks, months, or days)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -289,44 +330,53 @@ fun CalendarScreen(
             color = ZkylightColors.Surface,
             shadowElevation = 2.dp
         ) {
-            when (viewMode) {
-                CalendarViewMode.WEEK -> WeekGridView(
-                    anchorDate = anchorDate,
-                    events = filteredEvents,
-                    memberById = memberById,
-                    onSlotClick = ::openNewEventForSlot,
-                    onEventClick = ::openEditEvent
-                )
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 0,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                val pageDate = dateForCalendarPage(baseAnchorDate, activePagerMode, page)
+                when (activePagerMode) {
+                    CalendarViewMode.WEEK -> WeekGridView(
+                        anchorDate = pageDate,
+                        events = filteredEvents,
+                        memberById = memberById,
+                        onSlotClick = ::openNewEventForSlot,
+                        onEventClick = ::openEditEvent
+                    )
 
-                CalendarViewMode.SUMMARY -> WeekSummaryView(
-                    anchorDate = anchorDate,
-                    events = filteredEvents,
-                    memberById = memberById,
-                    onAddForDay = { clickedDate -> openNewEventForSlot(clickedDate, 10) },
-                    onEventClick = ::openEditEvent
-                )
+                    CalendarViewMode.SUMMARY -> WeekSummaryView(
+                        anchorDate = pageDate,
+                        events = filteredEvents,
+                        memberById = memberById,
+                        onAddForDay = { clickedDate -> openNewEventForSlot(clickedDate, 10) },
+                        onEventClick = ::openEditEvent
+                    )
 
-                CalendarViewMode.MONTH -> MonthGridView(
-                    anchorDate = anchorDate,
-                    events = filteredEvents,
-                    memberById = memberById,
-                    onDayClick = { clickedDate ->
-                        openNewEventForSlot(clickedDate, 10)
-                    },
-                    onOpenDayGrid = { clickedDate ->
-                        anchorDate = clickedDate
-                        onViewModeChange(CalendarViewMode.DAY)
-                    },
-                    onEventClick = ::openEditEvent
-                )
+                    CalendarViewMode.MONTH -> MonthGridView(
+                        anchorDate = pageDate,
+                        events = filteredEvents,
+                        memberById = memberById,
+                        onDayClick = { clickedDate ->
+                            openNewEventForSlot(clickedDate, 10)
+                        },
+                        onOpenDayGrid = { clickedDate ->
+                            baseAnchorDate = clickedDate
+                            activePagerMode = CalendarViewMode.DAY
+                            coroutineScope.launch { pagerState.scrollToPage(CALENDAR_PAGER_BASE_PAGE) }
+                            onViewModeChange(CalendarViewMode.DAY)
+                        },
+                        onEventClick = ::openEditEvent
+                    )
 
-                CalendarViewMode.DAY -> DayGridView(
-                    date = anchorDate,
-                    events = filteredEvents.filter { it.date == anchorDate },
-                    memberById = memberById,
-                    onSlotClick = { hour -> openNewEventForSlot(anchorDate, hour) },
-                    onEventClick = ::openEditEvent
-                )
+                    CalendarViewMode.DAY -> DayGridView(
+                        date = pageDate,
+                        events = filteredEvents.filter { it.date == pageDate },
+                        memberById = memberById,
+                        onSlotClick = { hour -> openNewEventForSlot(pageDate, hour) },
+                        onEventClick = ::openEditEvent
+                    )
+                }
             }
         }
     }
