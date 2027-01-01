@@ -650,6 +650,8 @@ private fun ZkylightAppContent(
                                             viewMode = state.settings.calendarViewMode,
                                             onViewModeChange = onCalendarViewModeChange,
                                             isSyncing = state.isSyncingCalendar,
+                                            calendarAuthWarning = state.calendarAuthWarning,
+                                            onOpenSettings = { selectTab(NavDestination.SETTINGS) },
                                             onSyncNow = onSyncCalendarsNow,
                                             onUpsertEvent = onUpsertEvent,
                                             onDeleteEvent = onDeleteEvent

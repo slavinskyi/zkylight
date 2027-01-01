@@ -120,11 +120,19 @@ def main() -> None:
         return
 
     refresh_token = payload.get("refresh_token", "")
+    granted_scope = payload.get("scope", "")
     if refresh_token:
         print("\n============================================================")
-        print("SUCCESS! Copy this Refresh Token into Zkylight:")
-        print("  Settings (PIN) -> Google Calendar -> Paste Refresh Token")
-        print("============================================================\n")
+        if "calendar" not in granted_scope.lower():
+            print("WARNING: Google Calendar scope was NOT granted!")
+            print(f"Granted scopes: {granted_scope or '(none)'}")
+            print("Re-run this script and make sure Google Calendar access is approved.")
+            print("============================================================\n")
+        else:
+            print("SUCCESS! Calendar access verified.")
+            print("Copy this Refresh Token into Zkylight:")
+            print("  Settings (PIN) -> Calendar -> Paste Refresh Token")
+            print("============================================================\n")
         print(refresh_token)
         print()
     else:

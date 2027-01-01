@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -126,6 +127,8 @@ fun CalendarScreen(
     viewMode: CalendarViewMode,
     onViewModeChange: (CalendarViewMode) -> Unit,
     isSyncing: Boolean = false,
+    calendarAuthWarning: String? = null,
+    onOpenSettings: () -> Unit = {},
     onSyncNow: () -> Unit = {},
     onUpsertEvent: (CalendarEvent) -> Unit,
     onDeleteEvent: (String) -> Unit,
@@ -318,6 +321,44 @@ fun CalendarScreen(
                         selectedLabelColor = Color.White
                     )
                 )
+            }
+        }
+
+        // Visible Token Expiration / Auth Error Banner (clears automatically once reconnected)
+        calendarAuthWarning?.let { warning ->
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFFDC2626).copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = Color(0xFFEF4444),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = warning,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ZkylightColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = onOpenSettings,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text("Reconnect in Settings", color = Color.White)
+                    }
+                }
             }
         }
 

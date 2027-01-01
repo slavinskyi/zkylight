@@ -16,6 +16,7 @@ import com.example.zkylight.data.ServerHealthMonitor
 import com.example.zkylight.data.SkiResortsService
 import com.example.zkylight.data.TelegramInboundCommand
 import com.example.zkylight.data.TelegramService
+import com.example.zkylight.data.TokenRefreshResult
 import com.example.zkylight.data.WeatherClient
 import com.example.zkylight.data.ZkylightLocalStore
 import com.example.zkylight.model.AppSettings
@@ -69,6 +70,7 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
 
     private var pendingSaveJob: Job? = null
+    private var lastNotifiedCalendarAuthWarning: String? = null
 
     init {
         refreshWeather()
@@ -495,14 +497,19 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
 
     private fun saveConnectedGoogleAccount(account: com.example.zkylight.model.GoogleAccountConfig) {
         mutateAndSave { s ->
+            val prior = s.settings.googleAccounts.find { it.email.equals(account.email, ignoreCase = true) }
+            val mergedAccount = if (prior != null) account.copy(id = prior.id) else account
             val existing = s.settings.googleAccounts.filterNot { it.email.equals(account.email, ignoreCase = true) }
             s.copy(
                 settings = s.settings.copy(
-                    googleAccounts = existing + account
-                )
+                    googleAccounts = existing + mergedAccount
+                ),
+                calendarAuthWarning = null
             )
         }
+        lastNotifiedCalendarAuthWarning = null
         showBanner("Google Account ${account.email} connected!")
+        syncAllCalendars(silent = true)
     }
 
     fun removeGoogleAccount(accountId: String) {
@@ -519,9 +526,11 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
                             googleCalendarId = null
                         )
                     } else m
-                }
+                },
+                calendarAuthWarning = null
             )
         }
+        lastNotifiedCalendarAuthWarning = null
         showBanner("Google Account disconnected")
     }
 
@@ -529,21 +538,29 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val s = _state.value.settings
             val acc = s.googleAccounts.find { it.id == accountId } ?: return@launch
-            val fresh = GoogleCalendarService.ensureFreshAccount(acc, s.googleClientId, s.googleClientSecret)
-            if (fresh == null) {
-                showBanner("Could not refresh token for ${acc.email}")
-                return@launch
+            when (val res = GoogleCalendarService.ensureFreshAccountDetailed(acc, s.googleClientId, s.googleClientSecret)) {
+                is TokenRefreshResult.ExpiredOrRevoked -> {
+                    _state.update { it.copy(calendarAuthWarning = res.reason, calendarSyncStatusText = res.reason) }
+                    showBanner("⚠️ ${res.reason}")
+                }
+                is TokenRefreshResult.NetworkError -> {
+                    showBanner("Could not reach Google to refresh ${acc.email}: ${res.reason}")
+                }
+                is TokenRefreshResult.Fresh -> {
+                    val cals = GoogleCalendarService.fetchCalendarList(res.account.accessToken)
+                    val updated = res.account.copy(calendars = cals)
+                    mutateAndSave { st ->
+                        st.copy(
+                            settings = st.settings.copy(
+                                googleAccounts = st.settings.googleAccounts.map { if (it.id == accountId) updated else it }
+                            ),
+                            calendarAuthWarning = null
+                        )
+                    }
+                    lastNotifiedCalendarAuthWarning = null
+                    showBanner("Found ${cals.size} calendars for ${acc.email}")
+                }
             }
-            val cals = GoogleCalendarService.fetchCalendarList(fresh.accessToken)
-            val updated = fresh.copy(calendars = cals)
-            mutateAndSave { st ->
-                st.copy(
-                    settings = st.settings.copy(
-                        googleAccounts = st.settings.googleAccounts.map { if (it.id == accountId) updated else it }
-                    )
-                )
-            }
-            showBanner("Found ${cals.size} calendars for ${acc.email}")
         }
     }
 
@@ -559,7 +576,8 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
             val updatedAccounts = snapshot.settings.googleAccounts.associateBy { it.id }.toMutableMap()
             val syncedMemberIds = mutableSetOf<String>()
             val fetchedRemoteEvents = mutableListOf<CalendarEvent>()
-            var errors = 0
+            val authWarnings = mutableListOf<String>()
+            var networkErrors = 0
 
             for (member in snapshot.members) {
                 when (member.calendarLinkType) {
@@ -568,26 +586,35 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
                         val calId = member.googleCalendarId
                         if (accId.isNullOrBlank() || calId.isNullOrBlank()) continue
                         val acc = updatedAccounts[accId] ?: continue
-                        val fresh = GoogleCalendarService.ensureFreshAccount(
+                        when (val refreshRes = GoogleCalendarService.ensureFreshAccountDetailed(
                             acc,
                             snapshot.settings.googleClientId,
                             snapshot.settings.googleClientSecret
-                        )
-                        if (fresh != null) {
-                            updatedAccounts[accId] = fresh
-                            val evs = GoogleCalendarService.fetchGoogleEvents(
-                                account = fresh,
-                                calendarId = calId,
-                                memberId = member.id,
-                                startDate = startDate,
-                                endDate = endDate,
-                                useGoogleLocalTime = snapshot.settings.calendarUseGoogleLocalTime,
-                                hourOffset = snapshot.settings.calendarHourOffset
-                            )
-                            fetchedRemoteEvents += evs
-                            syncedMemberIds += member.id
-                        } else {
-                            errors++
+                        )) {
+                            is TokenRefreshResult.Fresh -> {
+                                updatedAccounts[accId] = refreshRes.account
+                                val fetchRes = GoogleCalendarService.fetchGoogleEventsDetailed(
+                                    account = refreshRes.account,
+                                    calendarId = calId,
+                                    memberId = member.id,
+                                    startDate = startDate,
+                                    endDate = endDate,
+                                    useGoogleLocalTime = snapshot.settings.calendarUseGoogleLocalTime,
+                                    hourOffset = snapshot.settings.calendarHourOffset
+                                )
+                                if (fetchRes.authError != null) {
+                                    if (fetchRes.authError !in authWarnings) authWarnings += fetchRes.authError
+                                } else {
+                                    fetchedRemoteEvents += fetchRes.events
+                                    syncedMemberIds += member.id
+                                }
+                            }
+                            is TokenRefreshResult.ExpiredOrRevoked -> {
+                                if (refreshRes.reason !in authWarnings) authWarnings += refreshRes.reason
+                            }
+                            is TokenRefreshResult.NetworkError -> {
+                                networkErrors++
+                            }
                         }
                     }
 
@@ -620,14 +647,24 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
                 emptyList()
             }
 
+            val primaryAuthWarning = authWarnings.firstOrNull()
+
             mutateAndSave { s ->
-                // Keep events belonging to unlinked members + any pending local events not yet pushed (drop stale orthodox feasts before re-adding)
+                // Keep events belonging to unlinked/failed members + any pending local events not yet pushed
                 val retainedEvents = s.events.filter { ev ->
                     !ev.id.startsWith(OrthodoxCalendarService.EVENT_ID_PREFIX) &&
                         (ev.memberId !in syncedMemberIds || ev.syncStatus == SyncStatus.PENDING_SYNC)
                 }
                 val combined = (retainedEvents + fetchedRemoteEvents + orthodoxEvents).distinctBy { it.id }
                 val orthodoxSuffix = if (orthodoxEvents.isNotEmpty()) " + ${orthodoxEvents.size} Orthodox feasts" else ""
+                val statusText = when {
+                    primaryAuthWarning != null -> "⚠️ $primaryAuthWarning"
+                    syncedMemberIds.isEmpty() && networkErrors > 0 -> "Calendar sync offline (will retry automatically)"
+                    syncedMemberIds.isEmpty() && orthodoxEvents.isEmpty() -> "No remote calendars linked yet"
+                    syncedMemberIds.isEmpty() -> "Synced ${orthodoxEvents.size} Orthodox Old Calendar feasts"
+                    networkErrors > 0 -> "Synced ${fetchedRemoteEvents.size} events$orthodoxSuffix ($networkErrors network warning)"
+                    else -> "Synced ${fetchedRemoteEvents.size} events from ${syncedMemberIds.size} calendar(s)$orthodoxSuffix"
+                }
                 s.copy(
                     events = combined,
                     settings = s.settings.copy(
@@ -635,21 +672,34 @@ class ZkylightViewModel(application: Application) : AndroidViewModel(application
                         lastCalendarSyncMillis = System.currentTimeMillis()
                     ),
                     isSyncingCalendar = false,
-                    calendarSyncStatusText = if (syncedMemberIds.isEmpty() && orthodoxEvents.isEmpty()) {
-                        "No remote calendars linked yet"
-                    } else if (syncedMemberIds.isEmpty()) {
-                        "Synced ${orthodoxEvents.size} Orthodox Old Calendar feasts"
-                    } else if (errors > 0) {
-                        "Synced ${fetchedRemoteEvents.size} events$orthodoxSuffix ($errors account warning)"
-                    } else {
-                        "Synced ${fetchedRemoteEvents.size} events from ${syncedMemberIds.size} calendar(s)$orthodoxSuffix"
-                    }
+                    calendarSyncStatusText = statusText,
+                    calendarAuthWarning = primaryAuthWarning
                 )
             }
 
-            if (!silent) {
-                val msg = _state.value.calendarSyncStatusText
-                showBanner(msg)
+            if (primaryAuthWarning != null) {
+                val isNewAlert = primaryAuthWarning != lastNotifiedCalendarAuthWarning
+                if (isNewAlert || !silent) {
+                    showBanner("⚠️ $primaryAuthWarning")
+                }
+                if (isNewAlert) {
+                    lastNotifiedCalendarAuthWarning = primaryAuthWarning
+                    val cfg = _state.value.settings
+                    if (cfg.telegramBotToken.isNotBlank() && cfg.telegramChatId.isNotBlank()) {
+                        TelegramService.sendBotMessage(
+                            cfg.telegramBotToken,
+                            cfg.telegramChatId,
+                            "⚠️ Zkylight Calendar Alert: $primaryAuthWarning"
+                        )
+                    }
+                }
+            } else {
+                if (syncedMemberIds.isNotEmpty()) {
+                    lastNotifiedCalendarAuthWarning = null
+                }
+                if (!silent) {
+                    showBanner(_state.value.calendarSyncStatusText)
+                }
             }
         }
     }

@@ -508,6 +508,7 @@ data class ZkylightState(
     val settings: AppSettings = AppSettings(),
     val isSyncingCalendar: Boolean = false,
     val calendarSyncStatusText: String = "",
+    val calendarAuthWarning: String? = null,
     val isSyncingKeep: Boolean = false,
     val keepSyncStatusText: String = "",
     val isSyncingImmich: Boolean = false,

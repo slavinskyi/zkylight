@@ -34,6 +34,17 @@ sealed class GoogleAuthResult {
     data class Failure(val error: String) : GoogleAuthResult()
 }
 
+sealed class TokenRefreshResult {
+    data class Fresh(val account: GoogleAccountConfig) : TokenRefreshResult()
+    data class ExpiredOrRevoked(val reason: String) : TokenRefreshResult()
+    data class NetworkError(val reason: String) : TokenRefreshResult()
+}
+
+data class GoogleEventsFetchResult(
+    val events: List<CalendarEvent>,
+    val authError: String? = null
+)
+
 object GoogleCalendarService {
 
     private const val AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -186,8 +197,15 @@ object GoogleCalendarService {
                 val err = tokenJson.optString("error_description", tokenJson.optString("error", "Invalid refresh token"))
                 return@withContext GoogleAuthResult.Failure("Google rejected token: $err")
             }
+            val grantedScope = tokenJson.optString("scope", "")
             val email = fetchUserEmail(accessToken) ?: "Google Account"
-            val calendars = fetchCalendarList(accessToken)
+            val (calHttpCode, calBody) = httpGetDetailed("$CALENDAR_API_BASE/users/me/calendarList", accessToken)
+            if (calHttpCode == 401 || calHttpCode == 403 || (grantedScope.isNotBlank() && !grantedScope.contains("calendar", ignoreCase = true))) {
+                return@withContext GoogleAuthResult.Failure(
+                    "Connected to $email, but Google Calendar permission was not granted (HTTP $calHttpCode). Re-run auth and approve Calendar access."
+                )
+            }
+            val calendars = parseCalendarListJson(calBody)
             GoogleAuthResult.Success(
                 GoogleAccountConfig(
                     email = email,
@@ -202,17 +220,23 @@ object GoogleCalendarService {
         }
     }
 
-    suspend fun ensureFreshAccount(
+    suspend fun ensureFreshAccountDetailed(
         account: GoogleAccountConfig,
         clientId: String,
         clientSecret: String
-    ): GoogleAccountConfig? = withContext(Dispatchers.IO) {
+    ): TokenRefreshResult = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         if (account.accessToken.isNotBlank() && account.tokenExpiresAtMillis > now + 60_000L) {
-            return@withContext account
+            return@withContext TokenRefreshResult.Fresh(account)
         }
         if (account.refreshToken.isBlank() || clientId.isBlank()) {
-            return@withContext account.takeIf { it.accessToken.isNotBlank() }
+            return@withContext if (account.accessToken.isNotBlank()) {
+                TokenRefreshResult.Fresh(account)
+            } else {
+                TokenRefreshResult.ExpiredOrRevoked(
+                    "Google Calendar (${account.email}) is missing a refresh token â€” reconnect in Settings â†’ Calendar."
+                )
+            }
         }
         val form = mutableMapOf(
             "client_id" to clientId.trim(),
@@ -222,20 +246,43 @@ object GoogleCalendarService {
         if (clientSecret.isNotBlank()) {
             form["client_secret"] = clientSecret.trim()
         }
-        val tokenJson = postForm(TOKEN_ENDPOINT, form) ?: return@withContext null
+        val tokenJson = postForm(TOKEN_ENDPOINT, form)
+            ?: return@withContext TokenRefreshResult.NetworkError("Could not reach Google OAuth server (network error)")
         val newAccess = tokenJson.optString("access_token")
-        if (newAccess.isBlank()) return@withContext null
+        if (newAccess.isBlank()) {
+            val errCode = tokenJson.optString("error", "invalid_grant")
+            val errDesc = tokenJson.optString("error_description", errCode)
+            val isAuthExpired = errCode in setOf("invalid_grant", "invalid_client", "unauthorized_client", "access_denied")
+            return@withContext if (isAuthExpired) {
+                TokenRefreshResult.ExpiredOrRevoked(
+                    "Google Calendar token expired or revoked for ${account.email} ($errDesc). Reconnect in Settings â†’ Calendar."
+                )
+            } else {
+                TokenRefreshResult.NetworkError("Google token refresh failed ($errDesc)")
+            }
+        }
         val expiresIn = tokenJson.optLong("expires_in", 3600L)
-        account.copy(
-            accessToken = newAccess,
-            tokenExpiresAtMillis = now + (expiresIn * 1000L)
+        TokenRefreshResult.Fresh(
+            account.copy(
+                accessToken = newAccess,
+                tokenExpiresAtMillis = now + (expiresIn * 1000L)
+            )
         )
     }
 
-    suspend fun fetchCalendarList(accessToken: String): List<GoogleCalendarInfo> = withContext(Dispatchers.IO) {
-        try {
-            val body = httpGet("$CALENDAR_API_BASE/users/me/calendarList", accessToken) ?: return@withContext emptyList()
-            val items = JSONObject(body).optJSONArray("items") ?: return@withContext emptyList()
+    suspend fun ensureFreshAccount(
+        account: GoogleAccountConfig,
+        clientId: String,
+        clientSecret: String
+    ): GoogleAccountConfig? = when (val res = ensureFreshAccountDetailed(account, clientId, clientSecret)) {
+        is TokenRefreshResult.Fresh -> res.account
+        else -> null
+    }
+
+    private fun parseCalendarListJson(body: String?): List<GoogleCalendarInfo> {
+        if (body.isNullOrBlank()) return emptyList()
+        return try {
+            val items = JSONObject(body).optJSONArray("items") ?: return emptyList()
             (0 until items.length()).map { i ->
                 val item = items.getJSONObject(i)
                 GoogleCalendarInfo(
@@ -250,7 +297,11 @@ object GoogleCalendarService {
         }
     }
 
-    suspend fun fetchGoogleEvents(
+    suspend fun fetchCalendarList(accessToken: String): List<GoogleCalendarInfo> = withContext(Dispatchers.IO) {
+        parseCalendarListJson(httpGet("$CALENDAR_API_BASE/users/me/calendarList", accessToken))
+    }
+
+    suspend fun fetchGoogleEventsDetailed(
         account: GoogleAccountConfig,
         calendarId: String,
         memberId: String,
@@ -258,7 +309,7 @@ object GoogleCalendarService {
         endDate: LocalDate,
         useGoogleLocalTime: Boolean = true,
         hourOffset: Int = 0
-    ): List<CalendarEvent> = withContext(Dispatchers.IO) {
+    ): GoogleEventsFetchResult = withContext(Dispatchers.IO) {
         val zone = ZoneId.systemDefault()
         // Widen query bounds by 1 day on each side so edge-of-day events aren't clipped by TZ offset differences
         val timeMin = startDate.minusDays(1).atStartOfDay(zone).toInstant().toString()
@@ -268,10 +319,45 @@ object GoogleCalendarService {
             "?singleEvents=true&orderBy=startTime&maxResults=250" +
             "&timeMin=${urlEncode(timeMin)}&timeMax=${urlEncode(timeMax)}"
 
-        val body = httpGet(url, account.accessToken) ?: return@withContext emptyList()
+        val (httpCode, body) = httpGetDetailed(url, account.accessToken)
+        if (httpCode == 401 || httpCode == 403) {
+            val reason = if (httpCode == 401) {
+                "Google Calendar session expired for ${account.email} (HTTP 401). Reconnect in Settings â†’ Calendar."
+            } else {
+                "Google Calendar permission missing or revoked for ${account.email} (HTTP 403). Reconnect in Settings â†’ Calendar."
+            }
+            return@withContext GoogleEventsFetchResult(emptyList(), authError = reason)
+        }
+        if (body == null) return@withContext GoogleEventsFetchResult(emptyList())
+        GoogleEventsFetchResult(
+            events = parseGoogleEventsBody(body, account, calendarId, memberId, useGoogleLocalTime, hourOffset)
+        )
+    }
+
+    suspend fun fetchGoogleEvents(
+        account: GoogleAccountConfig,
+        calendarId: String,
+        memberId: String,
+        startDate: LocalDate,
+        endDate: LocalDate,
+        useGoogleLocalTime: Boolean = true,
+        hourOffset: Int = 0
+    ): List<CalendarEvent> = fetchGoogleEventsDetailed(
+        account, calendarId, memberId, startDate, endDate, useGoogleLocalTime, hourOffset
+    ).events
+
+    private fun parseGoogleEventsBody(
+        body: String,
+        account: GoogleAccountConfig,
+        calendarId: String,
+        memberId: String,
+        useGoogleLocalTime: Boolean,
+        hourOffset: Int
+    ): List<CalendarEvent> {
+        val zone = ZoneId.systemDefault()
         val rootJson = JSONObject(body)
         val calendarTimeZone = rootJson.optString("timeZone", "")
-        val items = rootJson.optJSONArray("items") ?: return@withContext emptyList()
+        val items = rootJson.optJSONArray("items") ?: return emptyList()
         val results = mutableListOf<CalendarEvent>()
         for (i in 0 until items.length()) {
             val item = items.getJSONObject(i)
@@ -360,7 +446,7 @@ object GoogleCalendarService {
                 )
             }
         }
-        results
+        return results
     }
 
     suspend fun pushCreateEvent(
@@ -759,7 +845,7 @@ object GoogleCalendarService {
         return runCatching { JSONObject(body).optString("email").takeIf { it.isNotBlank() } }.getOrNull()
     }
 
-    private fun httpGet(urlString: String, accessToken: String): String? {
+    private fun httpGetDetailed(urlString: String, accessToken: String): Pair<Int, String?> {
         return try {
             val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -768,15 +854,19 @@ object GoogleCalendarService {
                 setRequestProperty("Authorization", "Bearer $accessToken")
             }
             try {
-                if (conn.responseCode !in 200..299) return null
-                conn.inputStream.bufferedReader().use { it.readText() }
+                val code = conn.responseCode
+                if (code !in 200..299) return code to null
+                code to conn.inputStream.bufferedReader().use { it.readText() }
             } finally {
                 conn.disconnect()
             }
         } catch (_: Exception) {
-            null
+            -1 to null
         }
     }
+
+    private fun httpGet(urlString: String, accessToken: String): String? =
+        httpGetDetailed(urlString, accessToken).second
 
     private fun httpJsonRequest(method: String, urlString: String, accessToken: String, bodyJson: String): String? {
         return try {
